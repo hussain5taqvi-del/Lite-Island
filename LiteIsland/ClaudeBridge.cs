@@ -216,6 +216,12 @@ internal sealed class ClaudeBridge
         hooks[ev] = arr;
     }
 
+    public static bool IsInstalled()
+    {
+        try { return File.Exists(SettingsPath) && File.ReadAllText(SettingsPath).Contains("127.0.0.1:" + Port + "/", StringComparison.Ordinal); }
+        catch { return false; }
+    }
+
     public static void Uninstall()
     {
         try

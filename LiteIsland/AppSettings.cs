@@ -69,7 +69,7 @@ public sealed class AppSettings
     public bool ClipHistory { get; set; } = true;      // clipboard page (kept in RAM only, never saved)
     public string DownloadDir { get; set; } = "";      // empty = Downloads\LiteIsland
     public int DefaultQuality { get; set; } = 1080;
-    public int DlLimitMBps { get; set; } = 4;           // 0 = unlimited; keeps the rest of the PC online
+    public int DlLimitMBps { get; set; } = 0;           // 0 = unlimited; keeps the rest of the PC online
     public int RamLimitMb { get; set; } = 30;          // hard limit for the island process
     public List<AutoDeleteItem> AutoDelete { get; set; } = new();
     public int AppsKey { get; set; } = 0x14;           // hold to open the ring of favorite apps (virtual-key code, default Caps Lock)
@@ -81,7 +81,7 @@ public sealed class AppSettings
     public int RingKey { get; set; } = 0x58;           // hold this key on a selected file: the ring is open until it is let go (virtual-key code, default X)
     public Dictionary<string, List<string>> RingPins { get; set; } = new();   // formats pinned to the front of the ring, per file type
 
-    public double SilenceKeep { get; set; } = 0.05;   // "Remove silence": longest pause that stays between sounds (seconds)
+    public double SilenceKeep { get; set; } = 0.08;   // "Remove silence": longest pause that stays between sounds (seconds)
     public bool WallpaperOn { get; set; } = false;       // live wallpaper (video loop behind the icons)
     public string WallpaperPath { get; set; } = "";
     public bool WallpaperPause { get; set; } = true;     // pause when covered / on battery
@@ -145,7 +145,8 @@ public sealed class AppSettings
                     }
                     if (s.Version < 16) s.TextScale = Math.Max(s.TextScale, 100); // v1.2.5: text was too small
                     if (s.Version < 17) s.AnimStyle = "Scale"; // v1.2.5: Scale is the default animation (change it in Settings)
-                    s.Version = 17; // v1.2: shape, shadow, fonts, favorite songs (defaults apply automatically)
+                    if (s.Version < 18) s.DlLimitMBps = 0; // the limit was forced off before; it is a real option now (0 = unlimited)
+                    s.Version = 18; // v1.2: shape, shadow, fonts, favorite songs (defaults apply automatically)
                     s.Clamp();
                     return s;
                 }
@@ -155,7 +156,7 @@ public sealed class AppSettings
         {
             // Corrupt file: fall back to defaults
         }
-        return new AppSettings { Version = 17 };
+        return new AppSettings { Version = 18 };
     }
 
     public void Save()
@@ -202,12 +203,7 @@ public sealed class AppSettings
         AppsRing = true; // always on (no switch in Settings)
         if (AppsKey < 8 || AppsKey > 254 || AppsKey == 0x1B || AppsKey == 0x0D || AppsKey == 0x09) AppsKey = 0x14;
         if (RingKey < 8 || RingKey > 254 || RingKey == 0x1B || RingKey == 0x0D || RingKey == 0x09) RingKey = 0x58;
-        // These have no switch any more: always on / unlimited
-        FileWheel = true;
-        LinkDetect = true;
-        LinkAnySite = true;
-        ClipHistory = true;
-        DlLimitMBps = 0;
+        DlLimitMBps = Math.Clamp(DlLimitMBps, 0, 1000);
         DefaultQuality = Math.Clamp(DefaultQuality, 720, 4320);
         DownloadDir ??= "";
     }

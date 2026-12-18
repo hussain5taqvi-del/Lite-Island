@@ -44,6 +44,8 @@ public sealed class WeatherService : IDisposable
         _timer = new Timer(_ => _ = RefreshAsync(), null, 1500, Timeout.Infinite);
     }
 
+    public void RefreshNow() => _timer?.Change(100, Timeout.Infinite);
+
     public void SetCity(string city)
     {
         city = (city ?? "").Trim();

@@ -364,7 +364,7 @@ public partial class MainWindow
             {
                 await Tools.EnsureFFmpegAsync(status, ct);
                 var inv = System.Globalization.CultureInfo.InvariantCulture;
-                double keep = 0.08; // pauses longer than this are cut down to it
+                double keep = Math.Clamp(_s.SilenceKeep, 0.02, 0.5); // pauses longer than this are cut down to it (Settings)
                 // the cut-off adapts to this recording: loudness is measured first, so a noisy room still counts as silence
                 double th = await Task.Run(() => SilenceLevel(f), ct);
                 j.Detail = "Removing silence...";

@@ -50,3 +50,38 @@ public partial class MainWindow
         finally { _askGate.Release(); }
     }
 }
+
+public partial class MainWindow
+{
+    // ---------- helpers for the "Test" part of Settings ----------
+
+    public async void TestClaudePrompt()
+    {
+        try
+        {
+            int r = await ClaudeAskWindow.Ask(this, "my-project", "Bash", "npm run build", TimeSpan.FromSeconds(30));
+            await Task.Delay(300);
+            ClaudeAskWindow.Done(this, "Test", r == 1 ? "You pressed Allow" : r == 2 ? "You pressed Deny" : "Left to Claude (timeout or Decide in Claude)");
+        }
+        catch { }
+    }
+
+    public void TestClaudeDone() => ClaudeAskWindow.Done(this, "my-project", "Test: Claude finished a task.");
+
+    public string WeatherStatus()
+    {
+        var w = _weather.Current;
+        if (w == null) return "No weather yet (checking the internet)";
+        bool f = _s.UseFahrenheit;
+        double t = f ? w.TempC * 9 / 5 + 32 : w.TempC;
+        return w.City + " · " + Math.Round(t) + "°" + (f ? "F" : "C");
+    }
+
+    public void RefreshWeather() => _weather.RefreshNow();
+
+    public string CycleProfile()
+    {
+        ApplyProfile(Profiles[(ProfileIndex() + 1) % Profiles.Length].Name);
+        return _s.Profile;
+    }
+}

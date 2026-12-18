@@ -51,6 +51,7 @@ public partial class SettingsWindow : Window
         MiloPhonesCheck.IsChecked = _s.MiloHeadphones;
         MiloKeyBox.Text = MiloKey.Has ? "••••••••••••" : "";
         ShowKeyNames();
+        BuildMoreSettings();
         VersionText.Text = "LiteIsland v" + Updater.Current;
         AutoUpdateCheck.IsChecked = _s.AutoUpdate;
         RefreshUpdateUi();

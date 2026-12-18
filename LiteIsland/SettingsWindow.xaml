@@ -255,7 +255,7 @@
                 <TextBlock Text="Weather" Style="{StaticResource SectionHeader}" />
             </StackPanel>
             <Border Style="{StaticResource Card}">
-                <StackPanel>
+                <StackPanel x:Name="WeatherRows">
                     <Grid Margin="14,9">
                         <TextBlock Text="Temperature in Fahrenheit" Foreground="White" VerticalAlignment="Center" />
                         <CheckBox x:Name="FahrCheck" Style="{StaticResource Switch}" HorizontalAlignment="Right"
@@ -460,6 +460,7 @@
                     </Grid>
                 </StackPanel>
             </Border>
+            <StackPanel x:Name="MoreHost" />
             <Button Content="Reset to defaults" Style="{StaticResource RowButton}" Margin="0,22,0,0"
                     Click="Reset_Click" />
 
