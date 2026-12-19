@@ -42,8 +42,11 @@ Write-Host '[4/4] Filee converter (256 formats)'
 $fil = Join-Path $Release 'filee'
 if (Test-Path $fil) { Remove-Item $fil -Recurse -Force }
 $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/KnifeLemon/Filee/releases/latest' -Headers $ua
-$asset = $rel.assets | Where-Object { $_.name -match 'win.*portable.*\.zip$' } | Select-Object -First 1
-if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -match 'win.*\.zip$' } | Select-Object -First 1 }
+# Windows x64 only: an ARM64 build gives "Machine Type Mismatch" on normal PCs
+$wins = @($rel.assets | Where-Object { $_.name -match 'win.*\.zip$' -and $_.name -notmatch 'arm|aarch' })
+$asset = $wins | Where-Object { $_.name -match 'x64|x86_64|amd64|64' -and $_.name -match 'portable' } | Select-Object -First 1
+if (-not $asset) { $asset = $wins | Where-Object { $_.name -match 'portable' } | Select-Object -First 1 }
+if (-not $asset) { $asset = $wins | Select-Object -First 1 }
 if (-not $asset) { throw 'No Windows zip in the latest Filee release. Open README, section "Filee engine".' }
 $zip = Get-File $asset.browser_download_url $asset.name
 $x = Join-Path $cache 'filee-x'
@@ -52,6 +55,14 @@ Expand-Archive -Path $zip -DestinationPath $x -Force
 $root = (Get-ChildItem $x -Recurse -Filter 'filee-cli.exe' | Select-Object -First 1).Directory.FullName
 New-Item -ItemType Directory -Force -Path $fil | Out-Null
 Copy-Item (Join-Path $root '*') $fil -Recurse -Force
+# Guard: every .exe we ship must be x64 (0x8664), otherwise users get "Machine Type Mismatch"
+foreach ($e in (Get-ChildItem $fil -Recurse -Filter '*.exe' -File)) {
+    $b = [IO.File]::ReadAllBytes($e.FullName)
+    if ($b.Length -lt 0x100) { continue }
+    $pe = [BitConverter]::ToInt32($b, 0x3C)
+    $m = [BitConverter]::ToUInt16($b, $pe + 4)
+    if ($m -ne 0x8664 -and $m -ne 0x014c) { throw ("Wrong CPU type (0x{0:x}) in {1}" -f $m, $e.FullName) }
+}
 # Filee's tray app is not used, only its command line and its engines
 Remove-Item (Join-Path $fil 'Filee.exe') -Force -ErrorAction SilentlyContinue
 
