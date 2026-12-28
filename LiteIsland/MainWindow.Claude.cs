@@ -79,6 +79,8 @@ public partial class MainWindow
 
     public void RefreshWeather() => _weather.RefreshNow();
 
+    public void OpenTool(string tool) => LaunchTool(tool);
+
     public string CycleProfile()
     {
         ApplyProfile(Profiles[(ProfileIndex() + 1) % Profiles.Length].Name);

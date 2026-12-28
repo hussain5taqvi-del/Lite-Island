@@ -369,6 +369,7 @@ internal static class ToolHost
                     case "font": ScreenTools.Start(ScreenTools.Mode.Font); break;
                     case "calc": new CalcWindow().Show(); break;
                     case "qr": new QrWindow().Show(); break;
+                    case "phone": new PhoneWindow().Show(); break;
                     default: app.Shutdown(); break;
                 }
             }

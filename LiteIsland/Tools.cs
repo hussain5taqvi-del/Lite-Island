@@ -3,6 +3,8 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Net.Http;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -178,6 +180,84 @@ internal static class Tools
                     e.ExtractToFile(FFmpeg + ".new", true);
                 }
                 File.Move(FFmpeg + ".new", FFmpeg, true);
+                try { File.Delete(zip); } catch { }
+            }, ct).ConfigureAwait(false);
+        }
+        finally { Gate.Release(); }
+    }
+
+
+    // ---------- Android screen (scrcpy + adb), downloaded once when the Phone window asks for it ----------
+
+    public static string ScrcpyDir => Path.Combine(Dir, "scrcpy");
+    public static string ScrcpyExe => Path.Combine(ScrcpyDir, "scrcpy.exe");
+    public static string AdbExe => Path.Combine(ScrcpyDir, "adb.exe");
+    public static bool HasScrcpy => File.Exists(ScrcpyExe) && File.Exists(AdbExe);
+
+    private static async Task<string> ScrcpyUrlAsync(CancellationToken ct)
+    {
+        try
+        {
+            using var r = await Http.GetAsync("https://api.github.com/repos/Genymobile/scrcpy/releases/latest", ct).ConfigureAwait(false);
+            r.EnsureSuccessStatusCode();
+            var j = JsonNode.Parse(await r.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            var assets = j?["assets"]?.AsArray();
+            if (assets != null)
+                foreach (var a in assets)
+                {
+                    string n = a?["name"]?.ToString() ?? "";
+                    if (Regex.IsMatch(n, @"^scrcpy-win64-v[\d.]+\.zip$")) return a!["browser_download_url"]!.ToString();
+                }
+        }
+        catch (OperationCanceledException) { throw; }
+        catch { }
+
+        // fallback: the "latest" page redirects to the newest tag
+        using var h = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
+        h.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 LiteIsland/1.3");
+        using var resp = await h.GetAsync("https://github.com/Genymobile/scrcpy/releases/latest", ct).ConfigureAwait(false);
+        string loc = resp.Headers.Location?.ToString() ?? "";
+        string tag = loc.Substring(loc.LastIndexOf('/') + 1);
+        if (!Regex.IsMatch(tag, @"^v[\d.]+$")) throw new InvalidOperationException("Could not find the newest scrcpy version");
+        return "https://github.com/Genymobile/scrcpy/releases/download/" + tag + "/scrcpy-win64-" + tag + ".zip";
+    }
+
+    /// <summary>Free open-source phone mirroring (scrcpy with its own adb), about 30 MB, downloaded once.</summary>
+    public static async Task EnsureScrcpyAsync(Action<string>? status, CancellationToken ct)
+    {
+        if (HasScrcpy) return;
+        await Gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (HasScrcpy) return;
+            string url = await ScrcpyUrlAsync(ct).ConfigureAwait(false);
+            string zip = Path.Combine(Dir, "scrcpy.zip");
+            await DownloadAsync(url, zip, "Getting the Android screen tool", status, ct).ConfigureAwait(false);
+            status?.Invoke("Unpacking");
+            await Task.Run(() =>
+            {
+                string tmp = ScrcpyDir + ".new";
+                if (Directory.Exists(tmp)) Directory.Delete(tmp, true);
+                Directory.CreateDirectory(tmp);
+                string root = Path.GetFullPath(tmp) + Path.DirectorySeparatorChar;
+                using (var z = ZipFile.OpenRead(zip))
+                {
+                    var exe = z.Entries.FirstOrDefault(x => x.Name.Equals("scrcpy.exe", StringComparison.OrdinalIgnoreCase))
+                              ?? throw new InvalidOperationException("scrcpy.exe was not found in the download");
+                    string strip = exe.FullName.Substring(0, exe.FullName.Length - exe.Name.Length); // the folder inside the zip
+                    foreach (var e in z.Entries)
+                    {
+                        if (e.Name.Length == 0 || !e.FullName.StartsWith(strip, StringComparison.OrdinalIgnoreCase)) continue;
+                        string dest = Path.GetFullPath(Path.Combine(tmp, e.FullName.Substring(strip.Length)));
+                        if (!dest.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue; // never write outside the folder
+                        Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                        e.ExtractToFile(dest, true);
+                    }
+                }
+                if (!File.Exists(Path.Combine(tmp, "scrcpy.exe")) || !File.Exists(Path.Combine(tmp, "adb.exe")))
+                    throw new InvalidOperationException("scrcpy.exe or adb.exe was not found in the download");
+                if (Directory.Exists(ScrcpyDir)) Directory.Delete(ScrcpyDir, true);
+                Directory.Move(tmp, ScrcpyDir);
                 try { File.Delete(zip); } catch { }
             }, ct).ConfigureAwait(false);
         }

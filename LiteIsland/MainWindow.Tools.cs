@@ -68,7 +68,7 @@ public partial class MainWindow
         head.Children.Add(new TextBlock { Text = "Tools", Style = (Style)FindResource("PageTitle") });
         root.Children.Add(head);
 
-        var grid = new UniformGrid { Columns = 4, Rows = 2 };
+        var grid = new UniformGrid { Columns = 5, Rows = 2 };
         Grid.SetRow(grid, 1);
         root.Children.Add(grid);
 
@@ -81,6 +81,7 @@ public partial class MainWindow
         Add("font", "Font", () => LaunchTool("font"));
         Add("calc", "Calculator", () => LaunchTool("calc"));
         Add("qr", "QR", () => LaunchTool("qr"));
+        Add("phone", "Phone", () => LaunchTool("phone"));
 
         Border coffee = ToolTile("coffee", _coffee ? "Awake" : "Coffee", ToggleCoffee, out TextBlock cl, out _);
         _coffeeTile = coffee;

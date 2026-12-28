@@ -115,6 +115,12 @@ public partial class SettingsWindow
         RefreshClaudeStatus();
 
         // ----- Island features -----
+        MoreHost.Children.Add(Header("Phone", "#64D2FF"));
+        MoreHost.Children.Add(CardOf(
+            Row("Phone link (iPhone and Android)", "QR code: send files, text and links, use the phone as a remote", Btn("Open", () => _main.OpenTool("phone"), true)),
+            Row("Android screen", "Mirror and control an Android phone on this PC (USB or Wi-Fi)", Btn("Open", () => _main.OpenTool("phone")))
+        ));
+
         MoreHost.Children.Add(Header("Island features", "#0A84FF"));
         MoreHost.Children.Add(CardOf(
             Row("Clipboard history", "Kept in memory only, never saved", Sw(_s.ClipHistory, v => { _s.ClipHistory = v; Commit(); })),
