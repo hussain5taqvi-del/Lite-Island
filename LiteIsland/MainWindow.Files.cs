@@ -44,11 +44,11 @@ public partial class MainWindow
 
         ApplyTaskSettings();
 
-        // The OS already enforces the hard RAM limit; this only gives memory back when it gets close
-        _guardTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(20) };
+        // No hard RAM wall (it made the island lag): memory is given back at rest, once a minute at most
+        _guardTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(60) };
         _guardTimer.Tick += (_, _) =>
         {
-            if (!_expanded && !_hudActive && MemoryGuard.WorkingSetMb() > MemoryGuard.LimitMb * 0.85) TrimMemory();
+            if (!_expanded && !_hudActive && MemoryGuard.WorkingSetMb() > MemoryGuard.LimitMb * 1.3) TrimMemory();
         };
         _guardTimer.Start();
 

@@ -22,6 +22,23 @@ internal static class Adb
     public sealed record Svc(string Name, string Type, string Addr);
 
     private static bool _started;
+
+    public static readonly string LogPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LiteIsland", "phone-adb.log");
+
+    /// <summary>A small text log of what the Phone window asked adb and what adb answered (helps to find out why a phone does not connect).</summary>
+    public static void Log(string line)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!);
+            var fi = new FileInfo(LogPath);
+            if (fi.Exists && fi.Length > 200_000) File.Delete(LogPath);
+            File.AppendAllText(LogPath, DateTime.Now.ToString("HH:mm:ss ") + line.Replace('\r', ' ').Replace('\n', ' ') + "\n");
+        }
+        catch { }
+    }
+
     /// <summary>True when this window started the adb server (then it is also the one that stops it again).</summary>
     public static bool OwnsServer;
 
@@ -64,11 +81,14 @@ internal static class Adb
             if (!p.WaitForExit(timeoutMs))
             {
                 try { p.Kill(true); } catch { }
+                Log("adb " + string.Join(' ', args) + " -> timeout");
                 return (-1, "timeout");
             }
             // the pipes close with the process; never wait for them for long
             await Task.WhenAny(Task.WhenAll(o, e), Task.Delay(2000)).ConfigureAwait(false);
             string text = (o.IsCompletedSuccessfully ? o.Result : "") + (e.IsCompletedSuccessfully ? e.Result : "");
+            string shown = string.Join(' ', args.Select(a => a));
+            Log("adb " + shown + " -> " + p.ExitCode + " " + (text.Length > 400 ? text.Substring(0, 400) : text));
             return (p.ExitCode, text);
         }).ConfigureAwait(false);
     }
@@ -170,6 +190,8 @@ internal sealed class AndroidPanel : StackPanel
     private readonly TextBlock _pairText = Kit.T("", 12.5, false, Kit.Dim);
     private readonly Chip _stop;
     private readonly Chip _pairBtn;
+    private readonly Chip _soundChip;
+    private bool _sound;
     private readonly TextBox _addr = new(), _code = new(), _conn = new();
     private readonly DispatcherTimer _tick = new() { Interval = TimeSpan.FromSeconds(4) };
     private Process? _mirror;
@@ -205,6 +227,11 @@ internal sealed class AndroidPanel : StackPanel
         _main.Children.Add(head);
         _devs.Margin = new Thickness(0, 8, 0, 0);
         _main.Children.Add(_devs);
+
+        _soundChip = new Chip("Phone sound on PC: Off", () => { _sound = !_sound; _soundChip!.On = _sound; _soundChip.Text = "Phone sound on PC: " + (_sound ? "On" : "Off"); }, 28);
+        _soundChip.Box.HorizontalAlignment = HorizontalAlignment.Left;
+        _soundChip.Box.Margin = new Thickness(0, 8, 0, 0);
+        _main.Children.Add(_soundChip.Box);
 
         _stop = new Chip("Stop mirroring", StopMirror, 30) { };
         _stop.Box.Visibility = Visibility.Collapsed;
@@ -250,9 +277,12 @@ internal sealed class AndroidPanel : StackPanel
         _main.Children.Add(Field(_code, "Pairing code (6 digits)"));
         _main.Children.Add(Field(_conn, "Connect address from the main Wireless debugging screen"));
         var pair = new Chip("Pair and connect", () => _ = PairWithCodeAsync(), 32);
-        pair.Box.HorizontalAlignment = HorizontalAlignment.Left;
-        pair.Box.Margin = new Thickness(0, 8, 0, 0);
-        _main.Children.Add(pair.Box);
+        var connect = new Chip("Connect only", () => _ = ConnectOnlyAsync(_conn.Text.Trim()), 32);
+        var prow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
+        pair.Box.Margin = new Thickness(0, 0, 8, 0);
+        prow.Children.Add(pair.Box);
+        prow.Children.Add(connect.Box);
+        _main.Children.Add(prow);
         Children.Add(_main);
 
         _status.TextWrapping = TextWrapping.Wrap;
@@ -404,6 +434,15 @@ internal sealed class AndroidPanel : StackPanel
             psi.ArgumentList.Add(d.Serial);
             psi.ArgumentList.Add("--window-title");
             psi.ArgumentList.Add("Phone - " + d.Name);
+            // lighter on the PC and the network: Wi-Fi gets a smaller picture, sound only when asked for, 60 frames at most
+            bool wifi = d.Serial.Contains(':') || d.Serial.Contains("_adb-tls", StringComparison.OrdinalIgnoreCase);
+            psi.ArgumentList.Add("--max-size");
+            psi.ArgumentList.Add(wifi ? "1280" : "1920");
+            psi.ArgumentList.Add("--max-fps");
+            psi.ArgumentList.Add("60");
+            psi.ArgumentList.Add("--video-bit-rate");
+            psi.ArgumentList.Add(wifi ? "6M" : "12M");
+            if (!_sound) psi.ArgumentList.Add("--no-audio");
             psi.Environment["ADB"] = Tools.AdbExe;
             _mirrorErr = "";
             var p = new Process { StartInfo = psi, EnableRaisingEvents = true };
@@ -491,25 +530,35 @@ internal sealed class AndroidPanel : StackPanel
             Say("Paired. Connecting...");
             _pairText.Text = "Paired. Connecting...";
             Adb.Dev? found = null;
-            string? tried = null;
-            DateTime end2 = DateTime.UtcNow.AddSeconds(30);
+            string lastOut = "";
+            var tries = new Dictionary<string, int>();
+            DateTime end2 = DateTime.UtcNow.AddSeconds(75);
             while (DateTime.UtcNow < end2 && !cts.IsCancellationRequested)
             {
                 var now = await Adb.DevicesAsync();
-                found = now.FirstOrDefault(d => d.State == "device" && !before.Any(b => b.Serial == d.Serial));
+                // ready: either an address we know (the phone's own IP) or a phone that was not there before
+                found = now.FirstOrDefault(d => d.State == "device" && (d.Serial.StartsWith(host + ":", StringComparison.Ordinal) || !before.Any(b => b.Serial == d.Serial)));
                 if (found != null) break;
+
                 var svcs = await Adb.ServicesAsync();
-                var conn = svcs.FirstOrDefault(s => s.Type.Contains("connect", StringComparison.OrdinalIgnoreCase) && s.Addr.StartsWith(host + ":", StringComparison.Ordinal));
-                if (conn != null && conn.Addr != tried)
+                var conns = svcs.Where(s => s.Type.Contains("connect", StringComparison.OrdinalIgnoreCase)).ToList();
+                var mine = conns.Where(s => s.Addr.StartsWith(host + ":", StringComparison.Ordinal)).ToList();
+                if (mine.Count == 0) mine = conns.Take(3).ToList();   // the phone lists itself under another address: try what is offered
+                foreach (var c in mine)
                 {
-                    tried = conn.Addr;
-                    await Adb.RunAsync(new[] { "connect", conn.Addr }, 12000);
+                    tries.TryGetValue(c.Addr, out int n);
+                    if (n >= 4) continue;
+                    tries[c.Addr] = n + 1;
+                    var (_, o) = await Adb.RunAsync(new[] { "connect", c.Addr }, 12000);
+                    lastOut = o.Trim();
                 }
-                await Task.Delay(1200, cts.Token);
+                await Task.Delay(1500, cts.Token);
             }
             await RefreshAsync();
             if (found != null) { Say("Connected."); StartMirror(found); }
-            else Say(cts.IsCancellationRequested ? "Cancelled." : "Paired, but the phone did not connect. Press Refresh, or use the connect address below.");
+            else if (cts.IsCancellationRequested) Say("Cancelled.");
+            else Say("Paired, but the phone did not connect" + (lastOut.Length > 0 ? " (" + Short(lastOut) + ")" : "") +
+                     ". On the phone, Wireless debugging shows an IP address and port: type it in the last box below and press Connect.");
         }
         catch (OperationCanceledException) { Say("Cancelled."); }
         catch (Exception ex) { Say("Pairing failed: " + Short(ex.Message)); }
@@ -524,9 +573,30 @@ internal sealed class AndroidPanel : StackPanel
 
     // ---------- Wi-Fi pairing with a code (fallback) ----------
 
+    /// <summary>The phone is already paired: connect to the IP address and port that its Wireless debugging screen shows.</summary>
+    private async Task ConnectOnlyAsync(string addr)
+    {
+        if (addr.Length == 0) { Say("Type the IP address and port from the Wireless debugging screen (for example 192.168.1.5:41234)."); return; }
+        try
+        {
+            Say("Connecting...");
+            var (_, text) = await Adb.RunAsync(new[] { "connect", addr }, 15000);
+            bool ok = text.Contains("connected to", StringComparison.OrdinalIgnoreCase) || text.Contains("already connected", StringComparison.OrdinalIgnoreCase);
+            if (!ok) { Say("Could not connect: " + Short(text.Trim())); return; }
+            await Task.Delay(600);
+            var list = await Adb.DevicesAsync();
+            Rebuild(list);
+            var d = list.FirstOrDefault(x => x.State == "device" && x.Serial.StartsWith(addr, StringComparison.Ordinal)) ?? list.FirstOrDefault(x => x.State == "device");
+            if (d != null) { Say("Connected."); StartMirror(d); }
+            else Say("Connected, but the phone is not ready yet. Press Refresh in a moment.");
+        }
+        catch (Exception ex) { Say("Could not connect: " + Short(ex.Message)); }
+    }
+
     private async Task PairWithCodeAsync()
     {
         string a = _addr.Text.Trim(), c = _code.Text.Trim(), k = _conn.Text.Trim();
+        if (a.Length == 0 && c.Length == 0 && k.Length > 0) { await ConnectOnlyAsync(k); return; }
         if (a.Length == 0 || c.Length == 0) { Say("Type the pairing address and the pairing code from the phone."); return; }
         try
         {

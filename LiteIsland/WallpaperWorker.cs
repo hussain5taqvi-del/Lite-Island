@@ -92,7 +92,8 @@ internal static partial class WallpaperWorker
             _quit = true;
         }) { IsBackground = true, Name = "WpIn" }.Start();
 
-        MemoryGuard.Lean(40, 10);
+        // video: a small hard ceiling is fine; web: the .NET side needs room for the WebView2 interop, the browser runs in its own processes
+        if (LiveService.IsWeb(_video)) MemoryGuard.Lean(0, 30); else MemoryGuard.Lean(40, 10);
         _pipe = "liteisland-wp-" + Environment.ProcessId;
 
         if (LiveService.IsWeb(_video)) return RunWeb(pauseCovered, pauseBattery);   // a web (HTML) wallpaper, see WallpaperWorker.Web.cs
@@ -225,9 +226,11 @@ internal static partial class WallpaperWorker
                 "--no-config", "--no-terminal", "--aid=no", "--sid=no", "--sub-auto=no", "--audio-file-auto=no", "--cache-pause=no", "--keep-open=no", "--stop-screensaver=no", "--no-input-vo-keyboard", "--media-controls=no", "--msg-level=all=no", "--no-audio", "--no-osc", "--no-osd-bar", "--osd-level=0",
                 "--no-input-default-bindings", "--no-input-cursor", "--no-border", "--idle=no", "--loop-file=inf",
                 "--panscan=1.0", "--hwdec=auto-safe", "--vo=gpu", "--gpu-api=d3d11", "--gpu-context=d3d11",
-                "--scale=spline36", "--cscale=bilinear", "--dscale=mitchell", "--correct-downscaling=yes", "--interpolation=no", "--deband=no", "--dither-depth=no",
-                "--cache=no", "--demuxer-max-bytes=4MiB", "--demuxer-max-back-bytes=0", "--demuxer-readahead-secs=1", "--swapchain-depth=1", "--gpu-shader-cache=no", "--icc-cache=no", "--no-audio-display", "--vd-lavc-dr=yes", "--hr-seek=no",
-                "--vd-lavc-threads=1", "--ytdl=no", "--load-scripts=no", "--load-osd-console=no", "--load-stats-overlay=no",
+                // light on the graphics card: plain bilinear scaling (a wallpaper is never looked at pixel by pixel), no extra shader passes
+                "--scale=bilinear", "--cscale=bilinear", "--dscale=bilinear", "--correct-downscaling=no", "--linear-downscaling=no", "--sigmoid-upscaling=no",
+                "--interpolation=no", "--deband=no", "--dither-depth=no", "--video-sync=desync", "--framedrop=vo",
+                "--cache=no", "--demuxer-max-bytes=4MiB", "--demuxer-max-back-bytes=0", "--demuxer-readahead-secs=1", "--gpu-shader-cache=no", "--icc-cache=no", "--no-audio-display", "--vd-lavc-dr=yes", "--hr-seek=no",
+                "--vd-lavc-threads=2", "--vd-lavc-fast", "--ytdl=no", "--load-scripts=no", "--load-osd-console=no", "--load-stats-overlay=no",
                 "--screenshot-directory=nul", "--wid=" + _host.ToInt64(),
                 "--input-ipc-server=\\\\.\\pipe\\" + _pipe
             };
