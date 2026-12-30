@@ -102,17 +102,16 @@ public partial class WallpaperWindow : Window
         Reload();
     }
 
-    private void Latest_Click(object sender, RoutedEventArgs e)
+    private async void Latest_Click(object sender, RoutedEventArgs e)
     {
         string? f = LiveService.LatestDownload();
-        if (f == null) { ShowStatus("No video found in your Downloads folder (last 3 days).\nDownload one from the site first."); return; }
+        if (f == null) { ShowStatus("No video or web wallpaper (.zip) found in your Downloads folder (last 3 days).\nDownload one from the site first."); return; }
         try
         {
-            Directory.CreateDirectory(LiveService.LiveDir);
-            string dest = Path.Combine(LiveService.LiveDir, Path.GetFileName(f));
-            if (!File.Exists(dest)) File.Copy(f, dest);
+            ShowStatus("Adding...");
+            string dest = await Task.Run(() => LiveService.Import(f));
             LiveChosen?.Invoke(dest); SyncLiveSoon();
-            ShowStatus("Live wallpaper set: " + Path.GetFileName(f));
+            ShowStatus("Live wallpaper set: " + LiveService.DisplayName(dest));
         }
         catch (Exception ex) { ShowStatus("Could not use it: " + ex.Message); }
     }
@@ -132,30 +131,40 @@ public partial class WallpaperWindow : Window
         bool live = _tab == Tab.Live;
         var dlg = new Microsoft.Win32.OpenFileDialog
         {
-            Title = live ? "Choose a video" : "Choose a wallpaper",
-            Filter = live ? "Videos|*.mp4;*.webm;*.mkv;*.mov;*.avi|All files|*.*" : "Pictures|*.jpg;*.jpeg;*.png;*.bmp|All files|*.*"
+            Title = live ? "Choose a live wallpaper (video or web package)" : "Choose a wallpaper",
+            Filter = live ? "Live wallpapers|*.mp4;*.webm;*.mkv;*.mov;*.avi;*.zip;*.html;*.htm|All files|*.*" : "Pictures|*.jpg;*.jpeg;*.png;*.bmp|All files|*.*"
         };
         if (dlg.ShowDialog(this) != true) return;
 
         try
         {
             string src = dlg.FileName;
-            if (live ? !LiveService.IsVideo(src) : !WallpaperService.IsImage(src))
+            bool zip = Path.GetExtension(src).Equals(".zip", StringComparison.OrdinalIgnoreCase);
+            if (live ? !(LiveService.IsVideo(src) || LiveService.IsWeb(src) || zip) : !WallpaperService.IsImage(src))
             {
-                ShowStatus(live ? "Choose a video (MP4, WebM, MKV, MOV)." : "Choose a picture (JPG, PNG or BMP).");
+                ShowStatus(live ? "Choose a video (MP4, WebM, MKV, MOV) or a web wallpaper (.zip or .html)." : "Choose a picture (JPG, PNG or BMP).");
                 return;
             }
-            string dir = live ? LiveService.LiveDir : WallpaperService.StaticDir;
-            string dest = Path.Combine(dir, Path.GetFileName(src));
-            Directory.CreateDirectory(dir);
-            if (!File.Exists(dest))
+            if (live)
             {
-                ShowStatus("Copying...");
-                await Task.Run(() => File.Copy(src, dest));
-                ShowStatus("");
+                ShowStatus(zip || LiveService.IsWeb(src) ? "Unpacking..." : "Copying...");
+                string added = await Task.Run(() => LiveService.Import(src));
+                LiveChosen?.Invoke(added);
+                ShowStatus("Live wallpaper set.");
             }
-            if (live) { LiveChosen?.Invoke(dest); ShowStatus("Live wallpaper set."); }
-            else WallpaperManager.Apply(dest, ShowStatus);
+            else
+            {
+                string dir = WallpaperService.StaticDir;
+                string dest = Path.Combine(dir, Path.GetFileName(src));
+                Directory.CreateDirectory(dir);
+                if (!File.Exists(dest))
+                {
+                    ShowStatus("Copying...");
+                    await Task.Run(() => File.Copy(src, dest));
+                    ShowStatus("");
+                }
+                WallpaperManager.Apply(dest, ShowStatus);
+            }
             SyncLiveSoon();
         }
         catch (Exception ex)
@@ -172,7 +181,7 @@ public partial class WallpaperWindow : Window
         bool live = _tab == Tab.Live;
         LatestBtn.Visibility = live ? Visibility.Visible : Visibility.Collapsed;
         AddBtn.Visibility = lib ? Visibility.Collapsed : Visibility.Visible;
-        AddText.Text = live ? "Add video" : "Add picture";
+        AddText.Text = live ? "Add video or web" : "Add picture";
     }
 
     private void ShowStatus(string text)
@@ -572,17 +581,19 @@ public partial class WallpaperWindow : Window
             Background = B("#1FFFFFFF"),
             CornerRadius = new CornerRadius(17, 17, 0, 0)
         };
-        bool video = LiveService.IsVideo(file);
+        bool video = LiveService.IsLive(file);
+        bool web = LiveService.IsWeb(file);
         if (video) thumb.Child = Badge("LIVE");
+        if (web) thumb.Background = new LinearGradientBrush(Color.FromRgb(0x14, 0x1E, 0x33), Color.FromRgb(0x2B, 0x14, 0x33), 45);
         LoadLibThumb(thumb, file, video, _loadId);
         card.Tag = thumb;
         sp.Children.Add(thumb);
 
-        sp.Children.Add(TitleText(NiceName(file)));
+        sp.Children.Add(TitleText(LiveService.IsWeb(file) ? LiveService.DisplayName(file) : NiceName(file)));
 
         long size = 0;
-        try { size = new FileInfo(file).Length; } catch { }
-        string res = ResolutionOf(file);
+        try { size = LiveService.SizeOf(file); } catch { }
+        string res = web ? "Web" : ResolutionOf(file);
         sp.Children.Add(new TextBlock
         {
             Margin = new Thickness(14, 2, 14, 0),
@@ -616,7 +627,7 @@ public partial class WallpaperWindow : Window
         {
             try
             {
-                File.Delete(file);
+                LiveService.DeleteLive(file);
             }
             catch (Exception ex)
             {
@@ -653,7 +664,13 @@ public partial class WallpaperWindow : Window
                 bi = await Task.Run(async () =>
                 {
                     string src = file;
-                    if (video)
+                    if (LiveService.IsWeb(file))
+                    {
+                        string? pv = LiveService.PreviewImage(file);
+                        if (pv == null) return null;
+                        src = pv;
+                    }
+                    else if (video)
                     {
                         string? cov = await LiveFrames.CoverAsync(file);
                         if (cov == null) return null;

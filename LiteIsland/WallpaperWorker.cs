@@ -17,7 +17,7 @@ namespace LiteIsland;
 /// After a while hidden, mpv is closed completely to free its memory; it starts again when the desktop is visible.
 /// Talks to the island over stdin/stdout: in = QUIT, out = S|status, E|error.
 /// </summary>
-internal static class WallpaperWorker
+internal static partial class WallpaperWorker
 {
     // ---------- Win32 ----------
     private delegate bool EnumProc(IntPtr h, IntPtr l);
@@ -94,6 +94,8 @@ internal static class WallpaperWorker
 
         MemoryGuard.Lean(40, 10);
         _pipe = "liteisland-wp-" + Environment.ProcessId;
+
+        if (LiveService.IsWeb(_video)) return RunWeb(pauseCovered, pauseBattery);   // a web (HTML) wallpaper, see WallpaperWorker.Web.cs
 
         if (!File.Exists(_video)) { Say("E", "Video file was not found"); return 3; }
         if (!File.Exists(Tools.Mpv))

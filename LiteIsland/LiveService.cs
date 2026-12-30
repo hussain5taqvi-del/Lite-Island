@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
+using System.Text.Json;
 using System.Linq;
 using System.Net;
 using System.Text.RegularExpressions;
@@ -21,29 +23,244 @@ internal static class LiveService
 
     public static bool IsVideo(string path) => VideoExt.Contains(Path.GetExtension(path).ToLowerInvariant());
 
+    // ---------- web (HTML) wallpapers: a folder with index.html, shown live behind the icons ----------
+
+    public static bool IsWeb(string path)
+    {
+        string e = Path.GetExtension(path).ToLowerInvariant();
+        return e == ".html" || e == ".htm";
+    }
+
+    public static bool IsLive(string path) => IsVideo(path) || IsWeb(path);
+
+    private static string? Shallow(string dir)
+    {
+        try
+        {
+            string idx = Path.Combine(dir, "index.html");
+            if (File.Exists(idx)) return idx;
+            var l = Directory.GetFiles(dir, "*.html").Concat(Directory.GetFiles(dir, "*.htm")).ToArray();
+            return l.Length == 1 ? l[0] : null;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>The page to open for a wallpaper folder: project.json "file" (Wallpaper Engine), index.html, or the only .html file.</summary>
+    public static string? FindEntry(string dir)
+    {
+        try
+        {
+            string pj = Path.Combine(dir, "project.json");
+            if (File.Exists(pj))
+            {
+                try
+                {
+                    using var d = JsonDocument.Parse(File.ReadAllText(pj));
+                    if (d.RootElement.TryGetProperty("file", out var f) && f.ValueKind == JsonValueKind.String)
+                    {
+                        string root = Path.GetFullPath(dir) + Path.DirectorySeparatorChar;
+                        string p = Path.GetFullPath(Path.Combine(dir, f.GetString()!));
+                        if (p.StartsWith(root, StringComparison.OrdinalIgnoreCase) && File.Exists(p) && IsWeb(p)) return p;
+                    }
+                }
+                catch { }
+            }
+            string? e = Shallow(dir);
+            if (e != null) return e;
+            foreach (string sub in Directory.GetDirectories(dir))
+            {
+                e = Shallow(sub);
+                if (e != null) return e;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    public static bool ZipHasWebWallpaper(string zip)
+    {
+        try
+        {
+            using var z = ZipFile.OpenRead(zip);
+            return z.Entries.Any(e => IsWeb(e.Name) && e.Name.Length > 0);
+        }
+        catch { return false; }
+    }
+
+    private static string FolderName(string raw)
+    {
+        string n = raw;
+        foreach (char c in Path.GetInvalidFileNameChars()) n = n.Replace(c, '_');
+        n = n.Trim().TrimEnd('.');
+        if (n.Length == 0) n = "Web wallpaper";
+        return n.Length > 80 ? n.Substring(0, 80).Trim() : n;
+    }
+
+    /// <summary>Unpacks a web wallpaper package (.zip) into the Live folder and returns the page to show.</summary>
+    public static string ImportWebZip(string zipPath)
+    {
+        Directory.CreateDirectory(LiveDir);
+        string dest = Path.Combine(LiveDir, FolderName(Path.GetFileNameWithoutExtension(zipPath)));
+        if (Directory.Exists(dest))
+        {
+            string? have = FindEntry(dest);
+            if (have != null) return have;
+            Directory.Delete(dest, true);
+        }
+        string tmp = dest + ".new";
+        if (Directory.Exists(tmp)) Directory.Delete(tmp, true);
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string root = Path.GetFullPath(tmp) + Path.DirectorySeparatorChar;
+            long total = 0;
+            using (var z = ZipFile.OpenRead(zipPath))
+            {
+                if (z.Entries.Count > 20000) throw new InvalidDataException("The package has too many files.");
+                foreach (var e in z.Entries)
+                {
+                    if (e.Name.Length == 0) continue;
+                    total += e.Length;
+                    if (total > 2L * 1024 * 1024 * 1024) throw new InvalidDataException("The package is too big.");
+                    string target = Path.GetFullPath(Path.Combine(tmp, e.FullName));
+                    if (!target.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue; // never write outside the folder
+                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                    e.ExtractToFile(target, true);
+                }
+            }
+            if (FindEntry(tmp) == null) throw new InvalidDataException("This package has no web page (index.html) in it.");
+            Directory.Move(tmp, dest);
+        }
+        catch
+        {
+            try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch { }
+            throw;
+        }
+        return FindEntry(dest) ?? throw new InvalidDataException("This package has no web page (index.html) in it.");
+    }
+
+    /// <summary>A single .html file becomes its own wallpaper folder.</summary>
+    public static string ImportHtmlFile(string htmlPath)
+    {
+        Directory.CreateDirectory(LiveDir);
+        string dest = Path.Combine(LiveDir, FolderName(Path.GetFileNameWithoutExtension(htmlPath)));
+        Directory.CreateDirectory(dest);
+        string file = Path.Combine(dest, "index.html");
+        File.Copy(htmlPath, file, true);
+        return file;
+    }
+
+    public static string DisplayName(string path) =>
+        IsWeb(path) ? Path.GetFileName(Path.GetDirectoryName(path) ?? path) : Path.GetFileNameWithoutExtension(path);
+
+    public static long SizeOf(string path)
+    {
+        try
+        {
+            if (!IsWeb(path)) return new FileInfo(path).Length;
+            string dir = WallRoot(path);
+            return new DirectoryInfo(dir).EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length);
+        }
+        catch { return 0; }
+    }
+
+    /// <summary>The wallpaper's own folder inside the Live folder (an entry in a sub folder still belongs to its top folder).</summary>
+    private static string WallRoot(string entry)
+    {
+        string live = Path.GetFullPath(LiveDir) + Path.DirectorySeparatorChar;
+        string dir = Path.GetFullPath(Path.GetDirectoryName(entry) ?? entry);
+        while (true)
+        {
+            string? up = Path.GetDirectoryName(dir);
+            if (up == null || !(Path.GetFullPath(up) + Path.DirectorySeparatorChar).StartsWith(live, StringComparison.OrdinalIgnoreCase)) break;
+            if ((Path.GetFullPath(up) + Path.DirectorySeparatorChar).Equals(live, StringComparison.OrdinalIgnoreCase)) break;
+            dir = up;
+        }
+        return dir;
+    }
+
+    public static string? PreviewImage(string entry)
+    {
+        try
+        {
+            string dir = WallRoot(entry);
+            string[] names = { "preview", "thumbnail", "thumb", "cover", "poster", "screenshot" };
+            string[] exts = { ".jpg", ".jpeg", ".png", ".gif" };
+            foreach (string d in new[] { Path.GetDirectoryName(entry)!, dir }.Distinct())
+                foreach (string n in names)
+                    foreach (string x in exts)
+                    {
+                        string f = Path.Combine(d, n + x);
+                        if (File.Exists(f)) return f;
+                    }
+        }
+        catch { }
+        return null;
+    }
+
+    public static void DeleteLive(string path)
+    {
+        if (IsWeb(path))
+        {
+            string dir = WallRoot(path);
+            string live = Path.GetFullPath(LiveDir) + Path.DirectorySeparatorChar;
+            if ((Path.GetFullPath(dir) + Path.DirectorySeparatorChar).StartsWith(live, StringComparison.OrdinalIgnoreCase)
+                && !(Path.GetFullPath(dir) + Path.DirectorySeparatorChar).Equals(live, StringComparison.OrdinalIgnoreCase))
+                Directory.Delete(dir, true);
+            else File.Delete(path);
+        }
+        else File.Delete(path);
+    }
+
     public static List<string> LiveFiles()
     {
         try
         {
             if (!Directory.Exists(LiveDir)) return new List<string>();
-            return Directory.EnumerateFiles(LiveDir).Where(IsVideo).OrderByDescending(f => File.GetLastWriteTime(f)).Take(200).ToList();
+            var list = Directory.EnumerateFiles(LiveDir).Where(IsVideo).Select(f => (P: f, T: File.GetLastWriteTime(f))).ToList();
+            foreach (string d in Directory.EnumerateDirectories(LiveDir))
+            {
+                if (d.EndsWith(".new", StringComparison.OrdinalIgnoreCase)) continue;
+                string? e = FindEntry(d);
+                if (e != null) list.Add((e, Directory.GetLastWriteTime(d)));
+            }
+            return list.OrderByDescending(x => x.T).Take(200).Select(x => x.P).ToList();
         }
         catch { return new List<string>(); }
     }
 
-    /// <summary>Newest video in the Downloads folder (last 3 days). Used after a manual download from the site.</summary>
+    /// <summary>Newest video or web wallpaper package (.zip) in the Downloads folder (last 3 days). Used after a manual download from a site.</summary>
     public static string? LatestDownload()
     {
         try
         {
             string dl = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
             if (!Directory.Exists(dl)) return null;
-            return Directory.EnumerateFiles(dl).Where(IsVideo)
+            var recent = Directory.EnumerateFiles(dl)
+                .Where(f => IsVideo(f) || Path.GetExtension(f).Equals(".zip", StringComparison.OrdinalIgnoreCase))
                 .Select(f => new FileInfo(f))
-                .Where(f => f.Length > 1_000_000 && f.LastWriteTime > DateTime.Now.AddDays(-3))
-                .OrderByDescending(f => f.LastWriteTime).FirstOrDefault()?.FullName;
+                .Where(f => f.LastWriteTime > DateTime.Now.AddDays(-3))
+                .OrderByDescending(f => f.LastWriteTime);
+            foreach (var f in recent)
+            {
+                if (IsVideo(f.Name)) { if (f.Length > 1_000_000) return f.FullName; }
+                else if (f.Length > 5_000 && ZipHasWebWallpaper(f.FullName)) return f.FullName;
+            }
+            return null;
         }
         catch { return null; }
+    }
+
+    /// <summary>Turns a chosen file (video, .zip package or .html page) into a live wallpaper file inside the Live folder.</summary>
+    public static string Import(string src)
+    {
+        string ext = Path.GetExtension(src).ToLowerInvariant();
+        if (ext == ".zip") return ImportWebZip(src);
+        if (IsWeb(src)) return ImportHtmlFile(src);
+        Directory.CreateDirectory(LiveDir);
+        string dest = Path.Combine(LiveDir, Path.GetFileName(src));
+        if (!File.Exists(dest)) File.Copy(src, dest);
+        return dest;
     }
 
     // ---------- browsing ----------
