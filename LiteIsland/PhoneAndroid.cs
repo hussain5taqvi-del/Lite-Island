@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -88,7 +89,7 @@ internal static class Adb
             await Task.WhenAny(Task.WhenAll(o, e), Task.Delay(2000)).ConfigureAwait(false);
             string text = (o.IsCompletedSuccessfully ? o.Result : "") + (e.IsCompletedSuccessfully ? e.Result : "");
             string shown = string.Join(' ', args.Select(a => a));
-            Log("adb " + shown + " -> " + p.ExitCode + " " + (text.Length > 400 ? text.Substring(0, 400) : text));
+            Log("adb " + shown + " -> " + p.ExitCode + " " + (text.Length > 1500 ? text.Substring(0, 1500) : text));
             return (p.ExitCode, text);
         }).ConfigureAwait(false);
     }
@@ -276,6 +277,9 @@ internal sealed class AndroidPanel : StackPanel
         _main.Children.Add(Field(_addr, "Pairing address (for example 192.168.1.5:37123)"));
         _main.Children.Add(Field(_code, "Pairing code (6 digits)"));
         _main.Children.Add(Field(_conn, "Connect address from the main Wireless debugging screen"));
+        var details = new Chip("Copy details", () => _ = CopyDetailsAsync(), 26);
+        details.Box.HorizontalAlignment = HorizontalAlignment.Left;
+        details.Box.Margin = new Thickness(0, 10, 0, 0);
         var pair = new Chip("Pair and connect", () => _ = PairWithCodeAsync(), 32);
         var connect = new Chip("Connect only", () => _ = ConnectOnlyAsync(_conn.Text.Trim()), 32);
         var prow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
@@ -283,6 +287,7 @@ internal sealed class AndroidPanel : StackPanel
         prow.Children.Add(pair.Box);
         prow.Children.Add(connect.Box);
         _main.Children.Add(prow);
+        _main.Children.Add(details.Box);
         Children.Add(_main);
 
         _status.TextWrapping = TextWrapping.Wrap;
@@ -532,7 +537,9 @@ internal sealed class AndroidPanel : StackPanel
             Adb.Dev? found = null;
             string lastOut = "";
             var tries = new Dictionary<string, int>();
-            DateTime end2 = DateTime.UtcNow.AddSeconds(75);
+            DateTime start2 = DateTime.UtcNow, end2 = start2.AddSeconds(90);
+            bool scanned = false;
+            Adb.Log("paired with " + pairing.Addr + ", looking for the connect port");
             while (DateTime.UtcNow < end2 && !cts.IsCancellationRequested)
             {
                 var now = await Adb.DevicesAsync();
@@ -552,6 +559,25 @@ internal sealed class AndroidPanel : StackPanel
                     var (_, o) = await Adb.RunAsync(new[] { "connect", c.Addr }, 12000);
                     lastOut = o.Trim();
                 }
+                // mDNS did not give a usable port: ask the phone's ports directly
+                if (!scanned && (DateTime.UtcNow - start2).TotalSeconds > 10)
+                {
+                    scanned = true;
+                    _pairText.Text = "Searching the phone's connect port...";
+                    var hosts = svcs.Select(x => x.Addr.Contains(':') ? x.Addr.Substring(0, x.Addr.LastIndexOf(':')) : x.Addr)
+                                    .Append(host).Where(IsIp4).Distinct().ToList();
+                    foreach (string ip in hosts)
+                    {
+                        var ports = await ScanAsync(ip, cts.Token);
+                        Adb.Log("port scan " + ip + ": " + string.Join(',', ports.Take(20)));
+                        foreach (int pt in ports.Take(8))
+                        {
+                            var (_, o) = await Adb.RunAsync(new[] { "connect", ip + ":" + pt }, 10000);
+                            lastOut = o.Trim();
+                            if (o.Contains("connected to", StringComparison.OrdinalIgnoreCase)) break;
+                        }
+                    }
+                }
                 await Task.Delay(1500, cts.Token);
             }
             await RefreshAsync();
@@ -569,6 +595,47 @@ internal sealed class AndroidPanel : StackPanel
             _pairCts = null;
             cts.Dispose();
         }
+    }
+
+    /// <summary>Finds TCP ports that answer on the phone (the Wireless debugging "connect" port is random, 30000-50000).</summary>
+    private static async Task<List<int>> ScanAsync(string ip, CancellationToken ct)
+    {
+        var open = new System.Collections.Concurrent.ConcurrentBag<int>();
+        using var gate = new SemaphoreSlim(300);
+        var tasks = new List<Task>();
+        for (int port = 30000; port <= 50000 && !ct.IsCancellationRequested; port++)
+        {
+            await gate.WaitAsync(ct);
+            int pt = port;
+            tasks.Add(Task.Run(async () =>
+            {
+                try
+                {
+                    using var c = new TcpClient();
+                    var t = c.ConnectAsync(ip, pt);
+                    if (await Task.WhenAny(t, Task.Delay(350)) == t && c.Connected) open.Add(pt);
+                }
+                catch { }
+                finally { gate.Release(); }
+            }));
+        }
+        await Task.WhenAll(tasks);
+        return open.OrderBy(x => x).ToList();
+    }
+
+    private static bool IsIp4(string h) => System.Net.IPAddress.TryParse(h, out var a) && a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork;
+
+    private async Task CopyDetailsAsync()
+    {
+        try
+        {
+            var (_, v) = await Adb.RunAsync(new[] { "version" }, 5000);
+            string log = File.Exists(Adb.LogPath) ? File.ReadAllText(Adb.LogPath) : "(no log yet)";
+            if (log.Length > 14000) log = log.Substring(log.Length - 14000);
+            Kit.SetClipText("LiteIsland phone details\n" + Environment.OSVersion + "\n" + v.Trim() + "\n\n" + log);
+            Say("Details copied. Paste them in the chat.");
+        }
+        catch (Exception ex) { Say("Could not copy the details: " + Short(ex.Message)); }
     }
 
     // ---------- Wi-Fi pairing with a code (fallback) ----------
