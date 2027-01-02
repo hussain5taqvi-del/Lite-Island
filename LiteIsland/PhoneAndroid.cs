@@ -390,7 +390,7 @@ internal sealed class AndroidPanel : StackPanel
         _devs.Children.Clear();
         if (list.Count == 0)
         {
-            var t = Kit.T("No phone found yet. Plug it in with a USB cable (USB debugging on) or pair over Wi-Fi below.", 12.5, false, Kit.Faint);
+            var t = Kit.T("No phone found yet. Plug it in with a USB cable (USB debugging on). Then press Go wireless to continue without the cable, or pair over Wi-Fi below.", 12.5, false, Kit.Faint);
             t.TextWrapping = TextWrapping.Wrap;
             t.TextTrimming = TextTrimming.None;
             _devs.Children.Add(t);
@@ -409,9 +409,17 @@ internal sealed class AndroidPanel : StackPanel
             if (d.State == "device")
             {
                 var dev = d;
-                var mirror = new Chip("Mirror", () => StartMirror(dev), 30) { On = true };
-                Grid.SetColumn(mirror.Box, 1);
-                row.Children.Add(mirror.Box);
+                var btns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                bool usb = !d.Serial.Contains(':') && !d.Serial.Contains("_adb-tls", StringComparison.OrdinalIgnoreCase);
+                if (usb)
+                {
+                    var wl = new Chip("Go wireless", () => _ = GoWirelessAsync(dev), 30);
+                    wl.Box.Margin = new Thickness(0, 0, 6, 0);
+                    btns.Children.Add(wl.Box);
+                }
+                btns.Children.Add(new Chip("Mirror", () => StartMirror(dev), 30) { On = true }.Box);
+                Grid.SetColumn(btns, 1);
+                row.Children.Add(btns);
             }
             _devs.Children.Add(new Border { Background = Kit.Fill, CornerRadius = new CornerRadius(14), Padding = new Thickness(14, 9, 10, 9), Child = row });
         }
@@ -473,6 +481,47 @@ internal sealed class AndroidPanel : StackPanel
     private void StopMirror()
     {
         try { if (_mirror != null && !_mirror.HasExited) _mirror.Kill(true); } catch { }
+    }
+
+    /// <summary>
+    /// The classic scrcpy way to Wi-Fi: with the phone plugged in once, switch it to TCP/IP mode and connect to its Wi-Fi address.
+    /// Works on every Android version (no pairing, no mDNS). After this the cable can be removed.
+    /// </summary>
+    private async Task GoWirelessAsync(Adb.Dev d)
+    {
+        try
+        {
+            Say("Switching " + d.Name + " to Wi-Fi...");
+            // the phone's Wi-Fi address (read before the switch, the cable connection restarts afterwards)
+            var (_, r1) = await Adb.RunAsync(new[] { "-s", d.Serial, "shell", "ip", "route" }, 8000);
+            var m = System.Text.RegularExpressions.Regex.Match(r1, @"dev wlan\d+.*?src (\d+\.\d+\.\d+\.\d+)");
+            if (!m.Success) m = System.Text.RegularExpressions.Regex.Match(r1, @"src (\d+\.\d+\.\d+\.\d+)");
+            if (!m.Success)
+            {
+                var (_, r2) = await Adb.RunAsync(new[] { "-s", d.Serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0" }, 8000);
+                m = System.Text.RegularExpressions.Regex.Match(r2, @"inet (\d+\.\d+\.\d+\.\d+)/");
+            }
+            if (!m.Success) { Say("The phone has no Wi-Fi address. Connect it to the same Wi-Fi as this PC and try again."); return; }
+            string ip = m.Groups[1].Value;
+
+            var (_, t) = await Adb.RunAsync(new[] { "-s", d.Serial, "tcpip", "5555" }, 10000);
+            if (t.Contains("error", StringComparison.OrdinalIgnoreCase)) { Say("Could not switch to Wi-Fi: " + Short(t.Trim())); return; }
+
+            for (int i = 0; i < 6; i++)
+            {
+                await Task.Delay(1500);
+                var (_, o) = await Adb.RunAsync(new[] { "connect", ip + ":5555" }, 10000);
+                if (o.Contains("connected to", StringComparison.OrdinalIgnoreCase))
+                {
+                    var list = await Adb.DevicesAsync();
+                    Rebuild(list);
+                    var w = list.FirstOrDefault(x => x.State == "device" && x.Serial == ip + ":5555");
+                    if (w != null) { Say("Wireless. You can unplug the cable now."); StartMirror(w); return; }
+                }
+            }
+            Say("Switched, but the PC could not reach " + ip + ". Make sure the PC and the phone are on the same Wi-Fi.");
+        }
+        catch (Exception ex) { Say("Could not go wireless: " + Short(ex.Message)); }
     }
 
     // ---------- Wi-Fi pairing with a QR code ----------
