@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -11,6 +12,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 
@@ -190,6 +192,22 @@ internal sealed class AndroidPanel : StackPanel
     private readonly Image _qr = new() { Width = 190, Height = 190, Stretch = Stretch.Uniform };
     private readonly TextBlock _pairText = Kit.T("", 12.5, false, Kit.Dim);
     private readonly Chip _stop;
+    private readonly Border _stage;
+    private readonly TextBlock _stageHint;
+    private readonly StackPanel _mirrorBox = new() { Visibility = Visibility.Collapsed };
+    private readonly TextBlock _intro;
+    private readonly DispatcherTimer _syncTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
+    private IntPtr _mirrorHwnd;
+    private Window? _win;
+    private bool _winHooked;
+
+    [StructLayout(LayoutKind.Sequential)] private struct RECT { public int L, T, R, B; }
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hgt, uint flags);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static extern IntPtr GetWindowLongPtr(IntPtr h, int index);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] private static extern IntPtr SetWindowLongPtr(IntPtr h, int index, IntPtr value);
     private readonly Chip _pairBtn;
     private readonly Chip _soundChip;
     private bool _sound;
@@ -202,7 +220,8 @@ internal sealed class AndroidPanel : StackPanel
 
     public AndroidPanel()
     {
-        var intro = Kit.T("Show your Android phone on this PC and control it with the mouse and keyboard.", 13, false, Kit.Dim);
+        var intro = Kit.T("Show your Android phone right here and control it with the mouse and keyboard.", 13, false, Kit.Dim);
+        _intro = intro;
         intro.TextWrapping = TextWrapping.Wrap;
         intro.TextTrimming = TextTrimming.None;
         Children.Add(intro);
@@ -234,11 +253,20 @@ internal sealed class AndroidPanel : StackPanel
         _soundChip.Box.Margin = new Thickness(0, 8, 0, 0);
         _main.Children.Add(_soundChip.Box);
 
-        _stop = new Chip("Stop mirroring", StopMirror, 30) { };
-        _stop.Box.Visibility = Visibility.Collapsed;
-        _stop.Box.HorizontalAlignment = HorizontalAlignment.Left;
-        _stop.Box.Margin = new Thickness(0, 8, 0, 0);
-        _main.Children.Add(_stop.Box);
+        _stop = new Chip("Stop mirroring", StopMirror, 30);
+        _stop.Box.HorizontalAlignment = HorizontalAlignment.Center;
+        _stop.Box.Margin = new Thickness(0, 10, 0, 0);
+
+        _stageHint = Kit.T("Starting the phone screen...", 12.5, false, Kit.Faint);
+        _stageHint.HorizontalAlignment = HorizontalAlignment.Center;
+        _stageHint.VerticalAlignment = VerticalAlignment.Center;
+        _stage = new Border
+        {
+            Width = 240, Height = 500, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 14, 0, 0),
+            CornerRadius = new CornerRadius(10), Background = Brushes.Black, Child = _stageHint
+        };
+        _mirrorBox.Children.Add(_stage);
+        _mirrorBox.Children.Add(_stop.Box);
 
         // ---- Wi-Fi pairing ----
         var sep = new Border { Height = 1, Background = Kit.Sep, Margin = new Thickness(0, 16, 0, 14) };
@@ -289,13 +317,15 @@ internal sealed class AndroidPanel : StackPanel
         _main.Children.Add(prow);
         _main.Children.Add(details.Box);
         Children.Add(_main);
+        Children.Add(_mirrorBox);
 
         _status.TextWrapping = TextWrapping.Wrap;
         _status.TextTrimming = TextTrimming.None;
         _status.Margin = new Thickness(0, 12, 0, 0);
         Children.Add(_status);
 
-        _tick.Tick += (_, _) => { if (_active && _pairCts == null) _ = RefreshAsync(); };
+        _tick.Tick += (_, _) => { if (_active && _pairCts == null && !Mirroring) _ = RefreshAsync(); };
+        _syncTimer.Tick += (_, _) => SyncMirror();
         UpdateVisibility();
     }
 
@@ -338,6 +368,7 @@ internal sealed class AndroidPanel : StackPanel
             if (Tools.HasScrcpy) { _ = RefreshAsync(); _tick.Start(); }
         }
         else _tick.Stop();
+        SyncMirror();
     }
 
     /// <summary>Called when the window closes. The mirror keeps running on its own; adb is only stopped when nothing needs it.</summary>
@@ -345,9 +376,8 @@ internal sealed class AndroidPanel : StackPanel
     {
         _tick.Stop();
         try { _pairCts?.Cancel(); } catch { }
-        bool mirroring = false;
-        try { mirroring = _mirror != null && !_mirror.HasExited; } catch { }
-        if (!mirroring) Adb.Shutdown();
+        StopMirror();   // the phone screen lives inside this window: it goes away with it
+        Adb.Shutdown();
     }
 
     // ---------- download ----------
@@ -447,6 +477,7 @@ internal sealed class AndroidPanel : StackPanel
             psi.ArgumentList.Add(d.Serial);
             psi.ArgumentList.Add("--window-title");
             psi.ArgumentList.Add("Phone - " + d.Name);
+            psi.ArgumentList.Add("--window-borderless");   // the picture is placed inside the Phone window (see AttachAsync)
             // lighter on the PC and the network: Wi-Fi gets a smaller picture, sound only when asked for, 60 frames at most
             bool wifi = d.Serial.Contains(':') || d.Serial.Contains("_adb-tls", StringComparison.OrdinalIgnoreCase);
             psi.ArgumentList.Add("--max-size");
@@ -463,7 +494,7 @@ internal sealed class AndroidPanel : StackPanel
             p.OutputDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data) && e.Data.Contains("ERROR", StringComparison.OrdinalIgnoreCase)) _mirrorErr = e.Data.Trim(); };
             p.Exited += (_, _) => Dispatcher.InvokeAsync(() =>
             {
-                _stop.Box.Visibility = Visibility.Collapsed;
+                EndMirrorUi();
                 bool bad = false;
                 try { bad = p.ExitCode != 0; } catch { }
                 Say(bad && _mirrorErr.Length > 0 ? "Mirroring stopped: " + Short(_mirrorErr) : "Mirroring closed.");
@@ -472,10 +503,120 @@ internal sealed class AndroidPanel : StackPanel
             p.BeginErrorReadLine();
             p.BeginOutputReadLine();
             _mirror = p;
-            _stop.Box.Visibility = Visibility.Visible;
-            Say("Mirroring " + d.Name + ". Use the mouse and keyboard in the phone window.");
+            BeginMirrorUi();
+            Say("Mirroring " + d.Name + ". Use the mouse and keyboard on the picture.");
+            _ = AttachAsync(p);
         }
         catch (Exception ex) { Say("Could not start mirroring: " + Short(ex.Message)); }
+    }
+
+    // ---------- the phone screen inside this window ----------
+
+    private void BeginMirrorUi()
+    {
+        _stageHint.Visibility = Visibility.Visible;
+        _stage.Width = 240; _stage.Height = 500;
+        _intro.Visibility = Visibility.Collapsed;
+        _main.Visibility = Visibility.Collapsed;
+        _mirrorBox.Visibility = Visibility.Visible;
+    }
+
+    private void EndMirrorUi()
+    {
+        _syncTimer.Stop();
+        _mirrorHwnd = IntPtr.Zero;
+        _mirrorBox.Visibility = Visibility.Collapsed;
+        _intro.Visibility = Visibility.Visible;
+        UpdateVisibility();
+        if (_active && Tools.HasScrcpy) _ = RefreshAsync();
+    }
+
+    /// <summary>
+    /// scrcpy draws the picture in its own window. That window is made borderless, hidden from the taskbar, owned by the Phone window
+    /// and kept exactly over the black picture area, so it looks and behaves like a part of this window.
+    /// </summary>
+    private async Task AttachAsync(Process p)
+    {
+        try
+        {
+            IntPtr h = IntPtr.Zero;
+            for (int i = 0; i < 100; i++)
+            {
+                if (p.HasExited) return;
+                p.Refresh();
+                h = p.MainWindowHandle;
+                if (h != IntPtr.Zero) break;
+                await Task.Delay(120);
+            }
+            if (h == IntPtr.Zero) { Say("The phone screen did not appear. " + (_mirrorErr.Length > 0 ? Short(_mirrorErr) : "")); return; }
+            await Task.Delay(150);
+
+            _win = Window.GetWindow(this);
+            if (_win == null) return;
+            if (!_winHooked)
+            {
+                _winHooked = true;
+                _win.LocationChanged += (_, _) => SyncMirror();
+                _win.StateChanged += (_, _) => SyncMirror();
+                _win.SizeChanged += (_, _) => SyncMirror();
+                _win.Deactivated += (_, _) => { };
+            }
+
+            // the stage gets the shape of the phone picture
+            double aspect = 0.46;
+            if (GetWindowRect(h, out var r0))
+            {
+                double w0 = r0.R - r0.L, h0 = r0.B - r0.T;
+                if (w0 > 50 && h0 > 50) aspect = w0 / h0;
+            }
+            aspect = Math.Clamp(aspect, 0.3, 3.0);
+            double maxH = Math.Clamp(SystemParameters.WorkArea.Height - 330, 340, 680), maxW = 380;
+            double sh = maxH, sw = sh * aspect;
+            if (sw > maxW) { sw = maxW; sh = sw / aspect; }
+            _stage.Width = Math.Round(sw);
+            _stage.Height = Math.Round(sh);
+            _stageHint.Visibility = Visibility.Collapsed;
+
+            ShowWindow(h, 0);
+            IntPtr owner = new WindowInteropHelper(_win).Handle;
+            SetWindowLongPtr(h, -8, owner);                                                    // GWLP_HWNDPARENT: owned by the Phone window
+            long ex = GetWindowLongPtr(h, -20).ToInt64();                                       // GWL_EXSTYLE
+            ex = (ex & ~0x00040000L) | 0x00000080L;                                             // no taskbar button (not APPWINDOW, is TOOLWINDOW)
+            SetWindowLongPtr(h, -20, new IntPtr(ex));
+            long st = GetWindowLongPtr(h, -16).ToInt64();                                       // GWL_STYLE
+            st &= ~(0x00C00000L | 0x00040000L | 0x00080000L | 0x00020000L | 0x00010000L);       // caption, frame, system menu, min, max
+            SetWindowLongPtr(h, -16, new IntPtr(st));
+            _mirrorHwnd = h;
+
+            _win.UpdateLayout();
+            var wa = SystemParameters.WorkArea;   // the window got taller: keep it on the screen
+            if (_win.Top + _win.ActualHeight > wa.Bottom - 8) _win.Top = Math.Max(wa.Top + 8, wa.Bottom - _win.ActualHeight - 8);
+
+            await Task.Delay(60);
+            SyncMirror();
+            _syncTimer.Start();
+        }
+        catch (Exception ex) { Say("Could not show the phone screen here: " + Short(ex.Message)); }
+    }
+
+    /// <summary>Puts the scrcpy window exactly over the black picture area (or hides it while that area is not visible).</summary>
+    private void SyncMirror()
+    {
+        IntPtr h = _mirrorHwnd;
+        if (h == IntPtr.Zero) return;
+        try
+        {
+            if (!IsWindow(h)) { _mirrorHwnd = IntPtr.Zero; return; }
+            bool show = _win != null && _win.IsVisible && _win.WindowState != WindowState.Minimized && _stage.IsVisible && _stage.ActualWidth > 20;
+            if (!show) { ShowWindow(h, 0); return; }
+            var tl = _stage.PointToScreen(new Point(0, 0));
+            var br = _stage.PointToScreen(new Point(_stage.ActualWidth, _stage.ActualHeight));
+            int x = (int)Math.Round(tl.X), y = (int)Math.Round(tl.Y);
+            int w = Math.Max(10, (int)Math.Round(br.X - tl.X)), hh = Math.Max(10, (int)Math.Round(br.Y - tl.Y));
+            // HWND_TOPMOST (-1) like the Phone window itself; SWP_NOACTIVATE 0x10 | SWP_SHOWWINDOW 0x40
+            SetWindowPos(h, new IntPtr(-1), x, y, w, hh, 0x10 | 0x40);
+        }
+        catch { }
     }
 
     private void StopMirror()
